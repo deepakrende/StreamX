@@ -1,0 +1,31 @@
+{
+  "name": "streamx-iptv-player",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:client": "vite --host 0.0.0.0",
+    "dev:server": "node server/index.js",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "latest",
+    "vite": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "lucide-react": "^0.468.0",
+    "hls.js": "^1.5.17",
+    "express": "^4.21.2",
+    "cors": "^2.8.5",
+    "fast-xml-parser": "^4.5.0",
+    "express-rate-limit": "^7.5.0",
+    "concurrently": "^9.1.2"
+  },
+  "devDependencies": {},
+  "engines": {
+    "node": ">=20"
+  }
+}
