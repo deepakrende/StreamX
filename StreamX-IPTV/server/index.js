@@ -1,4 +1,3 @@
-
 import express from 'express';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
@@ -7,25 +6,79 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT || 3000);
+const VERSION = '2.1.0';
 
-// Railway reverse proxy configuration
+// Railway normally uses one trusted reverse proxy. Adjust only if your
+// deployment has a different, documented proxy chain.
 app.set('trust proxy', 1);
 
-// Middleware
-app.use(cors({
-  origin: process.env.APP_ORIGIN || true
-}));
+const log = (level, event, details = {}) => {
+  const entry = {
+    timestamp: new Date().toISOString(),
+    level,
+    service: 'streamx',
+    event,
+    ...details
+  };
+  const line = JSON.stringify(entry);
+  if (level === 'ERROR') console.error(line);
+  else if (level === 'WARN') console.warn(line);
+  else console.log(line);
+};
 
+const safeError = (error) => ({
+  name: error?.name || 'Error',
+  message: String(error?.message || 'Unknown error').slice(0, 500)
+});
+
+app.use((req, res, next) => {
+  req.requestId = randomUUID();
+  const started = Date.now();
+  res.setHeader('X-Request-ID', req.requestId);
+
+  log('INFO', 'http.request.started', {
+    requestId: req.requestId,
+    method: req.method,
+    path: req.path,
+    ip: req.ip
+  });
+
+  res.on('finish', () => {
+    log(res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARN' : 'INFO',
+      'http.request.completed', {
+        requestId: req.requestId,
+        method: req.method,
+        path: req.path,
+        status: res.statusCode,
+        durationMs: Date.now() - started
+      });
+  });
+  next();
+});
+
+app.use(cors({ origin: process.env.APP_ORIGIN || true }));
 app.use(express.json({ limit: '2mb' }));
 
 app.use('/api', rateLimit({
   windowMs: 60_000,
   max: 60,
   standardHeaders: true,
-  legacyHeaders: false
+  legacyHeaders: false,
+  handler: (req, res) => {
+    log('WARN', 'api.rate_limit.exceeded', {
+      requestId: req.requestId,
+      path: req.path,
+      ip: req.ip
+    });
+    res.status(429).json({
+      error: 'Too many requests. Please wait and try again.',
+      requestId: req.requestId
+    });
+  }
 }));
 
 const parser = new XMLParser({
@@ -34,376 +87,395 @@ const parser = new XMLParser({
   isArray: (name) => ['channel', 'programme'].includes(name)
 });
 
-// Validate URLs
 function validUrl(raw) {
   let u;
-
   try {
     u = new URL(raw);
   } catch {
     throw new Error('Enter a valid URL');
   }
-
   if (!['http:', 'https:'].includes(u.protocol)) {
     throw new Error('Only HTTP and HTTPS URLs are supported');
   }
-
   if (u.username || u.password) {
     throw new Error('Do not embed credentials in the URL');
   }
-
   return u;
 }
 
-// Block private network addresses
 function isPrivate(ip) {
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split('.').map(Number);
-
-    return (
-      a === 10 ||
-      a === 127 ||
-      a === 0 ||
+    return a === 10 || a === 127 || a === 0 ||
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      a >= 224
-    );
+      (a === 192 && b === 168) || a >= 224;
   }
-
   if (net.isIPv6(ip)) {
-    return (
-      ip === '::1' ||
-      ip.startsWith('fc') ||
-      ip.startsWith('fd') ||
-      ip.startsWith('fe80:') ||
-      ip === '::'
-    );
+    const normalized = ip.toLowerCase();
+    return normalized === '::1' || normalized.startsWith('fc') ||
+      normalized.startsWith('fd') || normalized.startsWith('fe80:') ||
+      normalized === '::' || normalized.startsWith('::ffff:');
   }
-
   return true;
 }
 
-// Safe provider request with timeout
-async function safeFetch(raw, opts = {}) {
+// Never log full URLs, query strings, usernames, passwords or stream paths.
+async function safeFetch(raw, opts = {}, context = {}) {
   const u = validUrl(raw);
+  const host = u.hostname;
 
-  const records = await dns.lookup(u.hostname, {
-    all: true
-  }).catch(() => []);
+  log('INFO', 'provider.request.started', {
+    requestId: context.requestId,
+    providerHost: host,
+    action: context.action || 'external_fetch'
+  });
 
-  if (
-    !records.length ||
-    records.some(x => isPrivate(x.address))
-  ) {
-    throw new Error(
-      'This host is not publicly reachable. Check the playlist host.'
-    );
+  const records = await dns.lookup(host, { all: true }).catch((error) => {
+    log('WARN', 'provider.dns_lookup.failed', {
+      requestId: context.requestId,
+      providerHost: host,
+      error: safeError(error)
+    });
+    return [];
+  });
+
+  if (!records.length || records.some(x => isPrivate(x.address))) {
+    throw new Error('This host is not publicly reachable. Check the playlist host.');
   }
 
   const controller = new AbortController();
-
-  const timer = setTimeout(
-    () => controller.abort(),
-    15000
-  );
+  const timer = setTimeout(() => controller.abort(), 15000);
 
   try {
-    const r = await fetch(u, {
+    const response = await fetch(u, {
       ...opts,
       signal: controller.signal,
       redirect: 'manual',
       headers: {
-        'user-agent': 'StreamX Player/2.0',
+        'user-agent': 'StreamX Player/2.1',
         ...(opts.headers || {})
       }
     });
 
-    if (r.status >= 300 && r.status < 400) {
-      throw new Error(
-        'Provider redirected the request. Use a supported final URL.'
-      );
+    if (response.status >= 300 && response.status < 400) {
+      throw new Error('Provider redirected the request. Use a supported final URL.');
+    }
+    if (!response.ok) {
+      throw new Error(`Provider returned HTTP ${response.status}`);
     }
 
-    if (!r.ok) {
-      throw new Error(`Provider returned HTTP ${r.status}`);
-    }
-
-    return r;
+    log('INFO', 'provider.request.headers_received', {
+      requestId: context.requestId,
+      providerHost: host,
+      action: context.action || 'external_fetch',
+      status: response.status,
+      contentType: response.headers.get('content-type') || 'unknown',
+      contentLength: response.headers.get('content-length') || 'unknown'
+    });
+    return response;
+  } catch (error) {
+    log('ERROR', 'provider.request.failed', {
+      requestId: context.requestId,
+      providerHost: host,
+      action: context.action || 'external_fetch',
+      error: safeError(error)
+    });
+    throw error;
   } finally {
     clearTimeout(timer);
   }
 }
 
-// Read response with a strict size limit
-async function readLimitedResponse(response, maxBytes, label) {
-  const contentLength = Number(
-    response.headers.get('content-length')
-  );
-
+async function readLimitedResponse(response, maxBytes, label, context = {}) {
+  const contentLength = Number(response.headers.get('content-length'));
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    throw new Error(
-      `${label} exceeds the allowed response size (${maxBytes / 1024 / 1024} MB)`
-    );
+    log('WARN', 'provider.response.rejected_size', {
+      requestId: context.requestId,
+      action: context.action,
+      label,
+      contentLength,
+      maxBytes
+    });
+    throw new Error(`${label} exceeds the allowed response size (${maxBytes / 1024 / 1024} MB)`);
   }
 
-  if (!response.body) {
-    throw new Error(`${label} returned an empty response`);
-  }
+  if (!response.body) throw new Error(`${label} returned an empty response`);
 
   const reader = response.body.getReader();
   const chunks = [];
   let total = 0;
-
   try {
     while (true) {
       const { done, value } = await reader.read();
-
       if (done) break;
-
       total += value.byteLength;
-
       if (total > maxBytes) {
         await reader.cancel();
-
-        throw new Error(
-          `${label} exceeds the allowed response size (${maxBytes / 1024 / 1024} MB)`
-        );
+        log('WARN', 'provider.response.rejected_size', {
+          requestId: context.requestId,
+          action: context.action,
+          label,
+          bytesRead: total,
+          maxBytes
+        });
+        throw new Error(`${label} exceeds the allowed response size (${maxBytes / 1024 / 1024} MB)`);
       }
-
       chunks.push(value);
     }
+  } catch (error) {
+    log('ERROR', 'provider.response.read_failed', {
+      requestId: context.requestId,
+      action: context.action,
+      label,
+      bytesRead: total,
+      error: safeError(error)
+    });
+    throw error;
   } finally {
     reader.releaseLock();
   }
 
   const result = new Uint8Array(total);
   let offset = 0;
-
   for (const chunk of chunks) {
     result.set(chunk, offset);
     offset += chunk.byteLength;
   }
-
+  log('INFO', 'provider.response.read_completed', {
+    requestId: context.requestId,
+    action: context.action,
+    label,
+    bytes: total
+  });
   return new TextDecoder().decode(result);
 }
 
-// Health check
-app.get('/api/health', (_, res) => {
-  res.json({
-    ok: true,
-    app: 'StreamX',
-    version: '2.0.1'
+function sendError(res, req, status, event, error, extra = {}) {
+  log('ERROR', event, {
+    requestId: req.requestId,
+    path: req.path,
+    ...extra,
+    error: safeError(error)
   });
+  res.status(status).json({
+    error: error?.message || 'Request failed',
+    requestId: req.requestId
+  });
+}
+
+app.get('/api/health', (req, res) => {
+  log('INFO', 'health.check', { requestId: req.requestId });
+  res.json({ ok: true, app: 'StreamX', version: VERSION });
 });
 
-// M3U playlist endpoint
 app.post('/api/playlist', async (req, res) => {
   try {
     const { url } = req.body || {};
+    if (!url) throw new Error('Playlist URL is required');
 
-    if (!url) {
-      return res.status(400).json({
-        error: 'Playlist URL is required'
-      });
-    }
-
-    const r = await safeFetch(url);
-
+    const parsedUrl = validUrl(url);
+    const response = await safeFetch(url, {}, {
+      requestId: req.requestId,
+      action: 'm3u_playlist'
+    });
     const text = await readLimitedResponse(
-      r,
-      15 * 1024 * 1024,
-      'Playlist'
+      response, 15 * 1024 * 1024, 'Playlist',
+      { requestId: req.requestId, action: 'm3u_playlist' }
     );
 
     if (!text.trimStart().startsWith('#EXTM3U')) {
-      throw new Error(
-        'The URL did not return a valid M3U playlist'
-      );
+      throw new Error('The URL did not return a valid M3U playlist');
     }
 
-    res.json({ content: text });
-
-  } catch (e) {
-    res.status(400).json({
-      error: e.message || 'Unable to load playlist'
+    log('INFO', 'playlist.loaded', {
+      requestId: req.requestId,
+      providerHost: parsedUrl.hostname,
+      characters: text.length
     });
+    res.json({ content: text, requestId: req.requestId });
+  } catch (error) {
+    sendError(res, req, 400, 'playlist.load.failed', error);
   }
 });
 
-// Xtream Codes API
 app.post('/api/xtream', async (req, res) => {
+  let action = 'unknown';
+  let providerHost = 'unknown';
   try {
     const {
-      server,
-      username,
-      password,
-      action = 'get_live_streams',
-      category_id,
-      series_id
+      server, username, password,
+      action: requestedAction = 'get_live_streams',
+      category_id, series_id
     } = req.body || {};
+    action = requestedAction;
 
     if (!server || !username || !password) {
-      return res.status(400).json({
-        error: 'Server, username and password are required'
-      });
+      throw new Error('Server, username and password are required');
     }
 
-    const base = validUrl(server).origin;
+    const serverUrl = validUrl(server);
+    providerHost = serverUrl.hostname;
+    const base = serverUrl.origin;
 
     const supportedActions = [
-      'player_api.php',
-      'xmltv.php',
-      'get_live_streams',
-      'get_vod_streams',
-      'get_series',
-      'get_live_categories',
-      'get_vod_categories',
-      'get_series_categories',
-      'get_short_epg',
-      'get_series_info'
+      'player_api.php', 'xmltv.php', 'get_live_streams',
+      'get_vod_streams', 'get_series', 'get_live_categories',
+      'get_vod_categories', 'get_series_categories',
+      'get_short_epg', 'get_series_info'
     ];
-
     if (!supportedActions.includes(action)) {
-      return res.status(400).json({
-        error: 'Unsupported provider action'
-      });
+      throw new Error('Unsupported provider action');
     }
+
+    log('INFO', 'xtream.action.started', {
+      requestId: req.requestId,
+      action,
+      providerHost,
+      hasCategoryId: Boolean(category_id),
+      hasSeriesId: Boolean(series_id)
+    });
 
     let url;
-
     if (action === 'xmltv.php') {
-      url =
-        `${base}/xmltv.php?username=${encodeURIComponent(username)}` +
-        `&password=${encodeURIComponent(password)}`;
-
+      url = `${base}/xmltv.php?username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`;
     } else {
-      const u = new URL('/player_api.php', base);
-
-      u.searchParams.set('username', username);
-      u.searchParams.set('password', password);
-
-      if (action !== 'player_api.php') {
-        u.searchParams.set('action', action);
-      }
-
-      if (category_id) {
-        u.searchParams.set('category_id', category_id);
-      }
-
-      if (series_id) {
-        u.searchParams.set('series_id', series_id);
-      }
-
-      url = u.toString();
+      const target = new URL('/player_api.php', base);
+      target.searchParams.set('username', username);
+      target.searchParams.set('password', password);
+      if (action !== 'player_api.php') target.searchParams.set('action', action);
+      if (category_id) target.searchParams.set('category_id', category_id);
+      if (series_id) target.searchParams.set('series_id', series_id);
+      url = target.toString();
     }
 
-    const r = await safeFetch(url);
+    const response = await safeFetch(url, {}, {
+      requestId: req.requestId,
+      action
+    });
 
-    // Authentication responses are kept small.
-    // Catalogues have a separate, larger limit.
     const categoryActions = ['get_vod_categories', 'get_series_categories'];
     const catalogueActions = ['get_vod_streams', 'get_series'];
-    const maxBytes = action === 'player_api.php' || categoryActions.includes(action)
-      ? 2 * 1024 * 1024
-      : catalogueActions.includes(action) && category_id
-        ? 15 * 1024 * 1024
-        : action === 'get_live_streams'
-          ? 25 * 1024 * 1024
-          : 2 * 1024 * 1024;
+    const maxBytes =
+      action === 'player_api.php' || categoryActions.includes(action) ? 2 * 1024 * 1024 :
+      catalogueActions.includes(action) && category_id ? 15 * 1024 * 1024 :
+      action === 'get_live_streams' ? 25 * 1024 * 1024 : 2 * 1024 * 1024;
 
-    const body = await readLimitedResponse(
-      r,
-      maxBytes,
-      action === 'player_api.php'
-        ? 'Authentication response'
-        : categoryActions.includes(action)
-          ? 'Provider category list'
-          : catalogueActions.includes(action)
-            ? 'Selected category catalogue'
-            : 'Provider response'
-    );
+    const label = action === 'player_api.php' ? 'Authentication response' :
+      categoryActions.includes(action) ? 'Provider category list' :
+      catalogueActions.includes(action) ? 'Selected category catalogue' :
+      'Provider response';
+
+    const body = await readLimitedResponse(response, maxBytes, label, {
+      requestId: req.requestId, action
+    });
 
     let data;
-
     try {
       data = JSON.parse(body);
     } catch {
-      throw new Error(
-        'Provider returned an invalid JSON response. Check the server URL and provider API.'
-      );
+      throw new Error('Provider returned invalid JSON. Check the server URL and provider API.');
     }
-
-    if (
-      !data ||
-      typeof data !== 'object'
-    ) {
-      throw new Error('Invalid provider response');
-    }
-
+    if (!data || typeof data !== 'object') throw new Error('Invalid provider response');
     if (action === 'player_api.php' && Array.isArray(data)) {
-      throw new Error(
-        'Provider returned a catalogue instead of account information'
-      );
+      throw new Error('Provider returned a catalogue instead of account information');
     }
 
-    res.json({ data });
-
-  } catch (e) {
-    console.error('Xtream API error:', e.message);
-
-    res.status(400).json({
-      error: e.message || 'Provider connection failed'
+    const itemCount = Array.isArray(data) ? data.length : undefined;
+    log('INFO', 'xtream.action.completed', {
+      requestId: req.requestId,
+      action,
+      providerHost,
+      itemCount,
+      responseBytes: Buffer.byteLength(body)
+    });
+    res.json({ data, requestId: req.requestId });
+  } catch (error) {
+    sendError(res, req, 400, 'xtream.action.failed', error, {
+      action,
+      providerHost
     });
   }
 });
 
-// XMLTV EPG endpoint
 app.post('/api/epg', async (req, res) => {
   try {
     const { url } = req.body || {};
-
-    if (!url) {
-      return res.status(400).json({
-        error: 'EPG URL is required'
-      });
-    }
-
-    const r = await safeFetch(url);
-
+    if (!url) throw new Error('EPG URL is required');
+    const parsedUrl = validUrl(url);
+    const response = await safeFetch(url, {}, {
+      requestId: req.requestId,
+      action: 'epg'
+    });
     const xml = await readLimitedResponse(
-      r,
-      35 * 1024 * 1024,
-      'EPG file'
+      response, 35 * 1024 * 1024, 'EPG file',
+      { requestId: req.requestId, action: 'epg' }
     );
-
     const data = parser.parse(xml);
-
-    res.json({
-      data: data.tv || data
+    const result = data.tv || data;
+    log('INFO', 'epg.loaded', {
+      requestId: req.requestId,
+      providerHost: parsedUrl.hostname,
+      programmeCount: Array.isArray(result.programme) ? result.programme.length : 0
     });
-
-  } catch (e) {
-    res.status(400).json({
-      error: e.message || 'Unable to load EPG'
-    });
+    res.json({ data: result, requestId: req.requestId });
+  } catch (error) {
+    sendError(res, req, 400, 'epg.load.failed', error);
   }
 });
 
-// Serve frontend
-const __dirname = path.dirname(
-  fileURLToPath(import.meta.url)
-);
+// Unknown API routes are logged distinctly before the frontend fallback.
+app.use('/api', (req, res) => {
+  log('WARN', 'api.route.not_found', {
+    requestId: req.requestId,
+    method: req.method,
+    path: req.path
+  });
+  res.status(404).json({ error: 'API route not found', requestId: req.requestId });
+});
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.resolve(__dirname, '../dist');
-
 app.use(express.static(dist));
-
 app.get('*', (req, res) => {
   res.sendFile(path.join(dist, 'index.html'));
 });
 
-// Start server
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`StreamX listening on ${PORT}`);
+app.use((error, req, res, next) => {
+  sendError(res, req, 500, 'server.unhandled_error', error);
+});
+
+const server = app.listen(PORT, '0.0.0.0', () => {
+  log('INFO', 'server.started', {
+    port: PORT,
+    version: VERSION,
+    node: process.version,
+    environment: process.env.NODE_ENV || 'development'
+  });
+});
+
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.on(signal, () => {
+    log('WARN', 'server.shutdown.started', { signal });
+    server.close(() => {
+      log('INFO', 'server.shutdown.completed', { signal });
+      process.exit(0);
+    });
+    setTimeout(() => {
+      log('ERROR', 'server.shutdown.forced', { signal });
+      process.exit(1);
+    }, 10000).unref();
+  });
+}
+
+process.on('unhandledRejection', (reason) => {
+  log('ERROR', 'process.unhandled_rejection', {
+    error: safeError(reason)
+  });
+});
+process.on('uncaughtException', (error) => {
+  log('ERROR', 'process.uncaught_exception', {
+    error: safeError(error)
+  });
+  process.exit(1);
 });
