@@ -302,16 +302,26 @@ app.post('/api/xtream', async (req, res) => {
 
     // Authentication responses are kept small.
     // Catalogues have a separate, larger limit.
-    const maxBytes = action === 'player_api.php'
+    const categoryActions = ['get_vod_categories', 'get_series_categories'];
+    const catalogueActions = ['get_vod_streams', 'get_series'];
+    const maxBytes = action === 'player_api.php' || categoryActions.includes(action)
       ? 2 * 1024 * 1024
-      : 25 * 1024 * 1024;
+      : catalogueActions.includes(action) && category_id
+        ? 15 * 1024 * 1024
+        : action === 'get_live_streams'
+          ? 25 * 1024 * 1024
+          : 2 * 1024 * 1024;
 
     const body = await readLimitedResponse(
       r,
       maxBytes,
       action === 'player_api.php'
         ? 'Authentication response'
-        : 'Provider catalogue'
+        : categoryActions.includes(action)
+          ? 'Provider category list'
+          : catalogueActions.includes(action)
+            ? 'Selected category catalogue'
+            : 'Provider response'
     );
 
     let data;
